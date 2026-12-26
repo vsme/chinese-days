@@ -88,6 +88,124 @@ it('requires an existing regression baseline', async () => {
   ).rejects.toThrow('not recorded');
 });
 
+function addFollowingNewYear(
+  calendar: string,
+  calendarYear: number,
+  chain: string
+) {
+  const block = readBlocks(calendar).find(b => b.year === calendarYear)!;
+  return (
+    calendar.slice(0, block.chainEnd) +
+    `\n    .ny()${chain}` +
+    calendar.slice(block.chainEnd)
+  );
+}
+
+it('rebuilds and compares previous-year cross-year dates without changing their original source', async () => {
+  const calendar = addFollowingNewYear(
+    source,
+    2025,
+    '.r(12, 31).w(12, 27).i(12, 31)'
+  );
+  fs.writeFileSync(path.join(root, 'src/holidays/generate.ts'), calendar);
+  const extraction = fixture();
+  const ny = extraction.holidays.find(h => h.id === 'ny')!;
+  ny.rest = [['2025-12-31', '2026-01-03']];
+  ny.work = ['2025-12-27', '2026-01-04'];
+  ny.inLieu = ['2025-12-31', '2026-01-02'];
+  const quote =
+    '元旦：2025年12月31日至2026年1月3日放假调休，共4天。2025年12月27日、2026年1月4日上班。';
+  ny.evidence = [{ url: sources[0].url, quote }];
+  const result = await runRegression({
+    root,
+    year,
+    sources: [{ ...sources[0], text: `${sources[0].text}\n${quote}` }],
+    extraction,
+  });
+  expect(result).toMatchObject({
+    success: true,
+    repositoryUnchanged: true,
+    differences: [],
+  });
+  const generated = fs.readFileSync(
+    path.join(root, 'cache/ai-regression-2026/generated-2026.txt'),
+    'utf8'
+  );
+  const previous = readBlocks(generated).find(b => b.year === 2025)!;
+  expect(previous.holidays).toEqual(
+    readBlocks(calendar).find(b => b.year === 2025)!.holidays
+  );
+  expect(
+    fs.readFileSync(path.join(root, 'src/holidays/generate.ts'), 'utf8')
+  ).toBe(calendar);
+});
+
+it('detects omitted prior-year dates even when the recorded baseline already contains them', async () => {
+  const calendar = addFollowingNewYear(
+    source,
+    2025,
+    '.r(12, 31).w(12, 27).i(12, 31)'
+  );
+  fs.writeFileSync(path.join(root, 'src/holidays/generate.ts'), calendar);
+  const result = await runRegression({
+    root,
+    year,
+    sources,
+    extraction: fixture(),
+  });
+  expect(result.success).toBe(false);
+  expect(result.repositoryUnchanged).toBe(true);
+  expect(result.differences).toEqual([
+    expect.objectContaining({
+      year: 2025,
+      holiday: 'ny',
+      field: 'rest',
+      expected: ['2025-01-01', '2025-12-31'],
+      actual: ['2025-01-01'],
+    }),
+    expect.objectContaining({ year: 2025, holiday: 'ny', field: 'work' }),
+    expect.objectContaining({ year: 2025, holiday: 'ny', field: 'inLieu' }),
+  ]);
+});
+
+it('rebuilds a previous-year fragment containing only a makeup workday', async () => {
+  // Move the makeup workday from Jan 4 to Dec 27 in the simulated calendar.
+  const calendar = addFollowingNewYear(source, 2025, '.w(12, 27)').replace(
+    '.ny().r(1, 1).to(1, 3).w(1, 4)',
+    '.ny().r(1, 1).to(1, 3)'
+  );
+  fs.writeFileSync(path.join(root, 'src/holidays/generate.ts'), calendar);
+  const extraction = fixture();
+  const ny = extraction.holidays.find(h => h.id === 'ny')!;
+  ny.work = ['2025-12-27'];
+  const quote = '元旦：2026年1月1日至3日放假调休，共3天。2025年12月27日上班。';
+  ny.evidence = [{ url: sources[0].url, quote }];
+  expect(
+    await runRegression({
+      root,
+      year,
+      sources: [{ ...sources[0], text: `${sources[0].text}\n${quote}` }],
+      extraction,
+    })
+  ).toMatchObject({
+    success: true,
+    repositoryUnchanged: true,
+    differences: [],
+  });
+});
+
+it('excludes the target year December New Year dates belonging to the next annual notice', async () => {
+  const calendar = addFollowingNewYear(source, 2026, '.r(12, 31).i(12, 31)');
+  fs.writeFileSync(path.join(root, 'src/holidays/generate.ts'), calendar);
+  expect(
+    await runRegression({ root, year, sources, extraction: fixture() })
+  ).toMatchObject({
+    success: true,
+    repositoryUnchanged: true,
+    differences: [],
+  });
+});
+
 it('prepares only an explicitly labelled test record and PR body after successful regression', async () => {
   const result = await prepareNotificationTest({
     root,

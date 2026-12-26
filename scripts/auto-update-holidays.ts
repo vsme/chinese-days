@@ -18,6 +18,10 @@ import {
 } from './holidays/update';
 import { holidayPolicy } from './holidays/policy';
 
+// Bump this when the prompt or extraction contract changes. Older proposals
+// may omit December dates even when the source and statutory policy match.
+const EXTRACTION_VERSION = 3;
+
 // AI proposes dates and reasons; deterministic validation runs before any write.
 export const extractionSchema = {
   type: 'object',
@@ -85,7 +89,7 @@ export async function extractWithAI(
             },
             {
               role: 'user',
-              content: `提取 ${year} 年完整的年度安排，结合公告中的明确修订。所有日期使用 YYYY-MM-DD，限定在 ${year} 年；跨年安排只提取该年内的部分。rest 是包含首尾的放假区间数组 [[开始,结束]]，单日用相同起止日期；只记录公告明确列出的放假日期，不扩展“与周末连休”中未逐日列出的普通周末（例如“6月10日放假，与周末连休”只写6月10日）。公告明确写出起止区间时保留区间内周末。鼓励或建议使用带薪年休假的日期不属于统一放假安排，不加入rest。work 只列明确要求上班的日期，不添加普通工作日。每个节日合并成一个条目，包括年末的元旦安排。节日 ID：ny元旦、s春节、t清明、l劳动节、d端午、n国庆、m中秋。只输出这7个常规节日，不添加未安排放假的纪念日或空条目。国庆中秋合并时，n记录联合区间，m记录给定法定日期表中的中秋当天（日期由项目农历转换得到）。inLieu 仅指通过补班换来的放假日，不包含正常周末、法定假日，以及法定假日遇周末或节日重叠产生的补假。根据给定规则和项目补假排序约定选择具体日期，并在 basis 中解释标准天数、补假天数和剩余调休日期；无需人工确认。evidence 只能引用公告材料中的 URL 及对应正文的连续原文，不得引用法定日期表、政策链接或本提示的文字。推算法定日期的依据写在 basis。国庆中秋合并时，m.rest 仍须填写给定的中秋当天，不可留空；m.evidence 复用公告中“国庆节、中秋节”合并放假那一段原文，不要求公告单独列出中秋日期。\n法定日期与分类规则：\n${JSON.stringify(holidayPolicy(year))}\n公告材料：\n${JSON.stringify(sources)}\n${feedback ? `上次自动校验未通过，请重新生成完整结果并修正以下问题：${feedback}` : ''}`,
+              content: `提取 ${year} 年完整的年度安排，结合公告中的明确修订。所有日期使用 YYYY-MM-DD。仅元旦（ny）允许跨年：完整提取 ${year} 年 1 月元旦安排及公告明确列出的 ${year - 1} 年 12 月相关放假、补班日期，即使上年只有补班也不能遗漏。跨年区间保留原始起止日期，按完整假期判断 inLieu，核对公告天数。evidence 引用完整元旦段落（含补班）。其他节日只允许 ${year} 年的日期。rest 是包含首尾的放假区间数组 [[开始,结束]]，单日用相同起止日期；只记录公告明确列出的放假日期，不扩展“与周末连休”中未逐日列出的普通周末（例如“6月10日放假，与周末连休”只写6月10日）。公告明确写出起止区间时保留区间内周末。鼓励或建议使用带薪年休假的日期不属于统一放假安排，不加入rest。work 只列明确要求上班的日期，不添加普通工作日。每个节日合并成一个条目。节日 ID：ny元旦、s春节、t清明、l劳动节、d端午、n国庆、m中秋。只输出这7个常规节日，不添加未安排放假的纪念日或空条目。国庆中秋合并时，n记录联合区间，m记录给定法定日期表中的中秋当天（日期由项目农历转换得到）。inLieu 仅指通过补班换来的放假日，不包含正常周末、法定假日，以及法定假日遇周末或节日重叠产生的补假。根据给定规则和项目补假排序约定选择具体日期，并在 basis 中解释标准天数、补假天数和剩余调休日期；无需人工确认。evidence 只能引用公告材料中的 URL 及对应正文的连续原文，不得引用法定日期表、政策链接或本提示的文字。推算法定日期的依据写在 basis。国庆中秋合并时，m.rest 仍须填写给定的中秋当天，不可留空；m.evidence 复用公告中“国庆节、中秋节”合并放假那一段原文，不要求公告单独列出中秋日期。\n法定日期与分类规则：\n${JSON.stringify(holidayPolicy(year))}\n公告材料：\n${JSON.stringify(sources)}\n${feedback ? `上次自动校验未通过，请重新生成完整结果并修正以下问题：${feedback}` : ''}`,
             },
           ],
           response_format: {
@@ -167,9 +171,8 @@ export async function runUpdate(options: UpdateOptions) {
       skipped: true,
     };
   const sources = validateSources(options.sources);
-  // Bump version when the extraction contract/prompt changes.
   const inputHash = hash({
-    version: 2,
+    version: EXTRACTION_VERSION,
     year: options.year,
     sources,
     policy: holidayPolicy(options.year),
@@ -179,7 +182,10 @@ export async function runUpdate(options: UpdateOptions) {
     for (const file of [options.previousReview, reviewPath]) {
       if (!file || !fs.existsSync(file)) continue;
       const cached = object(readJSON(file));
-      if (cached.version === 2 && cached.inputHash === inputHash) {
+      if (
+        cached.version === EXTRACTION_VERSION &&
+        cached.inputHash === inputHash
+      ) {
         // Revalidate cached AI output against the current statutory policy.
         validateAIDecisions(
           parseExtraction(cached.extraction, options.year, sources),
@@ -211,15 +217,18 @@ export async function runUpdate(options: UpdateOptions) {
   }
   check(decisions, 'No validated AI decisions');
   const review: Review = {
-    version: 2,
+    version: EXTRACTION_VERSION,
     year: options.year,
     sources,
     holidays: decisions,
   };
   const nextSource = appendYear(source, options.year, decisions);
   const receipt =
-    JSON.stringify({ version: 2, inputHash, extraction, review }, null, 2) +
-    '\n';
+    JSON.stringify(
+      { version: EXTRACTION_VERSION, inputHash, extraction, review },
+      null,
+      2
+    ) + '\n';
   const report = renderReport(review);
   // Complete every validation before writing any repository data.
   const sourceUpdated = writeIfChanged(sourcePath, nextSource);
