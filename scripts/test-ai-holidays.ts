@@ -6,7 +6,9 @@ import { runUpdate } from './auto-update-holidays';
 import { fetchHoliday } from './fetch';
 import {
   check,
+  filterDates,
   readBlocks,
+  renderChain,
   validateYear,
   type Calendar,
   type Source,
@@ -20,18 +22,24 @@ interface RegressionOptions {
   extraction?: unknown;
 }
 interface Difference {
+  year: number;
   holiday: string;
   field: 'rest' | 'work' | 'inLieu' | 'holiday';
   expected: string[];
   actual: string[];
 }
-function compare(expected: Calendar[], actual: Calendar[]): Difference[] {
+function compare(
+  year: number,
+  expected: Calendar[],
+  actual: Calendar[]
+): Difference[] {
   const differences: Difference[] = [];
   for (const id of new Set([...expected, ...actual].map(h => h.id))) {
     const before = expected.find(h => h.id === id);
     const after = actual.find(h => h.id === id);
     if (!before || !after) {
       differences.push({
+        year,
         holiday: id,
         field: 'holiday',
         expected: before ? [id] : [],
@@ -43,10 +51,34 @@ function compare(expected: Calendar[], actual: Calendar[]): Difference[] {
       const left = [...before[field]].sort(),
         right = [...after[field]].sort();
       if (JSON.stringify(left) !== JSON.stringify(right))
-        differences.push({ holiday: id, field, expected: left, actual: right });
+        differences.push({
+          year,
+          holiday: id,
+          field,
+          expected: left,
+          actual: right,
+        });
     }
   }
   return differences;
+}
+
+// December New Year's dates belong to the following annual notice. Clear them
+// from the disposable prior-year input so existing dates cannot hide omissions.
+function withoutFollowingNewYear(
+  holidays: Calendar[],
+  year: number
+): Calendar[] {
+  return holidays
+    .map(holiday =>
+      holiday.id === 'ny'
+        ? filterDates(holiday, day => !day.startsWith(`${year}-12-`))
+        : holiday
+    )
+    .filter(
+      holiday =>
+        holiday.rest.length || holiday.work.length || holiday.inLieu.length
+    );
 }
 
 // Recreate a recorded year only inside a disposable checkout snapshot.
@@ -85,6 +117,16 @@ export async function runRegression(options: RegressionOptions) {
       historical =
         historical.slice(0, block.start) + historical.slice(block.end);
     }
+    const previousYear = options.year - 1;
+    const previous = readBlocks(historical).find(b => b.year === previousYear);
+    if (previous) {
+      const holidays = withoutFollowingNewYear(previous.holidays, previousYear);
+      const chain = renderChain(previousYear, holidays);
+      historical =
+        historical.slice(0, previous.start) +
+        chain +
+        historical.slice(previous.end);
+    }
     const target = path.join(temporary, 'src/holidays/generate.ts');
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, historical);
@@ -101,9 +143,23 @@ export async function runRegression(options: RegressionOptions) {
       'Regression did not generate the requested year'
     );
     const generated = fs.readFileSync(target, 'utf8');
-    const actual = readBlocks(generated).find(b => b.year === options.year);
+    const generatedBlocks = readBlocks(generated);
+    const actual = generatedBlocks.find(b => b.year === options.year);
     check(actual, 'Generated year is missing');
-    summary.differences = compare(baseline.holidays, actual.holidays);
+    summary.differences = compare(
+      options.year,
+      withoutFollowingNewYear(baseline.holidays, options.year),
+      actual.holidays
+    );
+    const generatedPrevious = generatedBlocks.find(
+      b => b.year === previousYear
+    );
+    if (previous) {
+      check(generatedPrevious, 'Previous calendar year is missing');
+      summary.differences.push(
+        ...compare(previousYear, previous.holidays, generatedPrevious.holidays)
+      );
+    }
     fs.copyFileSync(result.reportPath, path.join(outputDir, 'report.md'));
     fs.copyFileSync(
       path.join(temporary, `data/holiday-reviews/${options.year}.json`),
@@ -111,7 +167,9 @@ export async function runRegression(options: RegressionOptions) {
     );
     fs.writeFileSync(
       path.join(outputDir, `generated-${options.year}.txt`),
-      generated.slice(actual.start, actual.end) + '\n'
+      [actual, ...(generatedPrevious ? [generatedPrevious] : [])]
+        .map(block => generated.slice(block.start, block.end))
+        .join('\n\n') + '\n'
     );
     check(
       summary.differences.length === 0,

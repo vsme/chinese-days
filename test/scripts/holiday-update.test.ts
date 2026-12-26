@@ -6,12 +6,15 @@ import axios from 'axios';
 import Arrangement, { Holiday } from '../../src/holidays/arrangement';
 import {
   date,
+  hash,
+  mergePreviousYear,
   parseExtraction,
   readBlocks,
   renderChain,
   renderReport,
   appendYear,
   selectNewYear,
+  splitByCalendarYear,
   validateAIDecisions,
   validateCalendar,
   validateSources,
@@ -87,6 +90,24 @@ const fixture = (): {
   })),
 });
 const parsed = () => parseExtraction(fixture(), 2026, sources);
+
+// Simulate a December extension to the 2026 break without changing real data.
+function crossYearFixture() {
+  const extraction = fixture();
+  const quote =
+    '元旦：2025年12月31日至2026年1月3日放假调休，共4天。2025年12月27日、2026年1月4日上班。';
+  Object.assign(extraction.holidays[0], {
+    rest: [['2025-12-31', '2026-01-03']],
+    work: ['2025-12-27', '2026-01-04'],
+    inLieu: ['2025-12-31', '2026-01-02'],
+    evidence: [{ url, quote }],
+  });
+  return {
+    year: 2026,
+    sources: [{ url, text: sources[0].text.replace(notices[0][4], quote) }],
+    extraction,
+  };
+}
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -321,6 +342,70 @@ describe('AI inLieu decisions and statutory validation', () => {
 });
 
 describe('deterministic generation and year isolation', () => {
+  it.each([
+    [2012, [], ['2011-12-31'], [], '.w(12, 31)'],
+    [
+      2019,
+      ['2018-12-30', '2018-12-31'],
+      ['2018-12-29'],
+      ['2018-12-31'],
+      '.r(12, 30).to(12, 31).w(12, 29).i(12, 31)',
+    ],
+    [2023, ['2022-12-31'], [], [], '.r(12, 31)'],
+  ] as const)(
+    'restores the %i New Year fragment byte for byte and exactly once',
+    (year, rest, work, inLieu, tail) => {
+      const original = calendarFixture(year - 1);
+      const before = original.replace(`\n    .ny()${tail};`, ';');
+      expect(before).not.toBe(original);
+      const january = readBlocks(source)
+        .find(b => b.year === year)!
+        .holidays.find(h => h.id === 'ny')!;
+      const byYear = splitByCalendarYear([
+        {
+          ...january,
+          rest: [...rest, ...january.rest],
+          work: [...work, ...january.work],
+          inLieu: [...inLieu, ...january.inLieu],
+          basis: 'Recorded historical New Year break',
+        },
+      ]);
+      expect(byYear.get(year)).toMatchObject([january]);
+      const december = byYear.get(year - 1)!;
+      expect(december).toMatchObject([{ id: 'ny', rest, work, inLieu }]);
+      const merged = mergePreviousYear(before, year - 1, december);
+      expect(merged).toBe(original);
+      expect(mergePreviousYear(merged, year - 1, december)).toBe(original);
+    }
+  );
+  it('fills only missing prior-year dates on a chain without a semicolon', () => {
+    const calendar =
+      'arrangement.y(2018).ny().r(1, 1).ny().w(12, 29) // preserve me';
+    const fragment: Decision = {
+      id: 'ny',
+      rest: ['2018-12-30', '2018-12-31'],
+      work: ['2018-12-29'],
+      inLieu: ['2018-12-31'],
+      basis: 'Recorded New Year break',
+      evidence: [],
+    };
+    const merged = mergePreviousYear(calendar, 2018, [fragment]);
+    expect(merged).toBe(
+      calendar.replace(' //', '\n    .ny().r(12, 30).to(12, 31).i(12, 31) //')
+    );
+    expect(mergePreviousYear(merged, 2018, [fragment])).toBe(merged);
+  });
+  it.each([
+    ['s', '2025-12-27'],
+    ['ny', '2025-11-30'],
+    ['ny', '2024-12-29'],
+    ['ny', '2026-12-27'],
+    ['ny', '2027-01-02'],
+  ])('rejects dates outside the notice window for %s: %s', (id, day) => {
+    const input = fixture();
+    input.holidays.find(h => h.id === id)!.work.push(day);
+    expect(() => parseExtraction(input, 2026, sources)).toThrow(/date/);
+  });
   it('preserves compact .r/.w/.i syntax with one line per holiday', () => {
     const chain = renderChain(2026, validateAIDecisions(parsed(), 2026));
     expect(chain).toContain('arrangement.y(2026)\n');
@@ -386,6 +471,87 @@ describe('update orchestration (no external API)', () => {
   afterEach(() => {
     fs.rmSync(root, { recursive: true, force: true });
   });
+  it('validates one complete break, records both calendar years and preserves unrelated source', async () => {
+    const options = crossYearFixture();
+    const file = path.join(root, 'src/holidays/generate.ts');
+    const record = path.join(root, 'data/holiday-reviews/2026.json');
+    const first = await runUpdate({ root, ...options });
+    const updated = fs.readFileSync(file, 'utf8');
+    const blocks = readBlocks(updated);
+    const added = blocks.find(b => b.year === 2026)!;
+    expect(added.holidays).toHaveLength(previous.length);
+    expect(added.holidays).toEqual(expect.arrayContaining(previous));
+    const inserted = '\n    .ny().r(12, 31).w(12, 27).i(12, 31)';
+    for (const before of readBlocks(historicalSource)) {
+      const after = blocks.find(b => b.year === before.year)!;
+      const recorded = historicalSource.slice(before.start, before.end);
+      expect(updated.slice(after.start, after.end)).toBe(
+        before.year === 2025 ? recorded.replace(/;$/, inserted + ';') : recorded
+      );
+    }
+    const receipt = fs.readFileSync(record, 'utf8');
+    const report = fs.readFileSync(first.reportPath, 'utf8');
+    expect(JSON.parse(receipt)).toMatchObject({
+      version: 3,
+      extraction: options.extraction,
+      review: { version: 3, year: 2026 },
+    });
+    expect(JSON.parse(receipt).review.holidays[0]).toMatchObject({
+      rest: ['2025-12-31', '2026-01-01', '2026-01-02', '2026-01-03'],
+      work: ['2025-12-27', '2026-01-04'],
+      inLieu: ['2025-12-31', '2026-01-02'],
+    });
+    expect(report).toContain('| 2025-12-27 | 六 | 元旦 | 补班 | 否 |');
+    expect(report).toContain('| 2025-12-31 | 三 | 元旦 | 放假 | 调休放假 |');
+    expect(fs.readdirSync(path.dirname(record))).toEqual(['2026.json']);
+    expect(await runUpdate({ root, ...options })).toMatchObject({
+      skipped: true,
+      updated: false,
+    });
+    expect(fs.readFileSync(file, 'utf8')).toBe(updated);
+    expect(fs.readFileSync(record, 'utf8')).toBe(receipt);
+    expect(fs.readFileSync(first.reportPath, 'utf8')).toBe(report);
+    expect(post).not.toHaveBeenCalled();
+  });
+  it.each(['truncated', 'work', 'inLieu'])(
+    'rejects a cross-year %s omission before writing',
+    async kind => {
+      const options = crossYearFixture();
+      const ny = options.extraction.holidays[0];
+      if (kind === 'truncated') {
+        Object.assign(ny, fixture().holidays[0], {
+          evidence: [{ url, quote: '2026年1月3日放假调休' }],
+        });
+      } else if (kind === 'work') ny.work.shift();
+      else ny.inLieu.shift();
+      await expect(runUpdate({ root, ...options })).rejects.toThrow(
+        /Cross-year|expected inLieu/
+      );
+      expect(
+        fs.readFileSync(path.join(root, 'src/holidays/generate.ts'), 'utf8')
+      ).toBe(historicalSource);
+      expect(fs.existsSync(path.join(root, 'data'))).toBe(false);
+      expect(fs.existsSync(path.join(root, 'cache'))).toBe(false);
+    }
+  );
+  it.each(['.ny().w(12, 31)', '.s().w(12, 27)', '.ny().r(12, 31)'])(
+    'stops on a prior-year conflict with %s before any write',
+    async conflict => {
+      const file = path.join(root, 'src/holidays/generate.ts');
+      const end = readBlocks(historicalSource).find(
+        b => b.year === 2025
+      )!.chainEnd;
+      const original =
+        historicalSource.slice(0, end) + conflict + historicalSource.slice(end);
+      fs.writeFileSync(file, original);
+      await expect(runUpdate({ root, ...crossYearFixture() })).rejects.toThrow(
+        /conflict/
+      );
+      expect(fs.readFileSync(file, 'utf8')).toBe(original);
+      expect(fs.existsSync(path.join(root, 'data'))).toBe(false);
+      expect(fs.existsSync(path.join(root, 'cache'))).toBe(false);
+    }
+  );
   it('skips existing years before validating sources, reading rules or calling AI', async () => {
     fs.writeFileSync(path.join(root, 'src/holidays/generate.ts'), source);
     const result = await runUpdate({
@@ -449,6 +615,62 @@ describe('update orchestration (no external API)', () => {
       expect(post.mock.calls[1][1].messages[1].content).toContain(
         'expected inLieu'
       );
+    } finally {
+      if (key === undefined) delete process.env.AI_API_KEY;
+      else process.env.AI_API_KEY = key;
+    }
+  });
+  it('ignores old single-year proposals and retries a truncated cross-year response', async () => {
+    const options = crossYearFixture();
+    const previousReview = path.join(root, 'previous.json');
+    const truncated = fixture();
+    truncated.holidays[0].evidence = options.extraction.holidays[0].evidence;
+    const inputHash = hash({
+      version: 2,
+      year: options.year,
+      sources: options.sources,
+      policy: holidayPolicy(options.year),
+    });
+    fs.writeFileSync(
+      previousReview,
+      JSON.stringify({ version: 2, inputHash, extraction: truncated })
+    );
+    const key = process.env.AI_API_KEY;
+    process.env.AI_API_KEY = 'test-only-key';
+    try {
+      for (const value of [truncated, options.extraction]) {
+        post.mockResolvedValueOnce({
+          data: {
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: { content: JSON.stringify(value) },
+              },
+            ],
+          },
+        });
+      }
+      await runUpdate({
+        root,
+        year: options.year,
+        sources: options.sources,
+        previousReview,
+      });
+      expect(post).toHaveBeenCalledTimes(2);
+      expect(post.mock.calls[0][1].messages[1].content).toContain(
+        '2025 年 12 月'
+      );
+      expect(post.mock.calls[1][1].messages[1].content).toContain(
+        'Cross-year rest dates'
+      );
+      const receipt = JSON.parse(
+        fs.readFileSync(
+          path.join(root, 'data/holiday-reviews/2026.json'),
+          'utf8'
+        )
+      );
+      expect(receipt.inputHash).not.toBe(inputHash);
+      expect(receipt.extraction).toEqual(options.extraction);
     } finally {
       if (key === undefined) delete process.env.AI_API_KEY;
       else process.env.AI_API_KEY = key;

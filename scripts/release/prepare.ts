@@ -4,8 +4,10 @@ import { execFileSync } from 'child_process';
 import {
   check,
   object,
-  readBlocks,
+  validateYearInsertion,
   parseExtraction,
+  splitByCalendarYear,
+  mergePreviousYear,
   validateAIDecisions,
   validateSources,
   validateYear,
@@ -136,19 +138,14 @@ export function prepareHolidayRelease(
     parseExtraction(record.extraction, year, validateSources(review.sources)),
     year
   );
-  const actual = readBlocks(mergedCalendar).find(b => b.year === year);
-  const canonical = (
-    items: typeof decisions | NonNullable<typeof actual>['holidays']
-  ) =>
-    items
-      .map(h => ({ id: h.id, rest: h.rest, work: h.work, inLieu: h.inLieu }))
-      .sort((a, b) => a.id.localeCompare(b.id));
-  check(
-    actual &&
-      JSON.stringify(canonical(actual.holidays)) ===
-        JSON.stringify(canonical(decisions)),
-    'Merged calendar does not match its validated review record'
+  const projected = splitByCalendarYear(decisions);
+  const baseline = git(root, 'show', `${merge}^1:src/holidays/generate.ts`);
+  const historical = mergePreviousYear(
+    baseline,
+    year - 1,
+    projected.get(year - 1) ?? []
   );
+  validateYearInsertion(historical, mergedCalendar, year, projected);
   const receiptPath = `data/holiday-releases/${year}.json`;
   if (fs.existsSync(path.join(root, receiptPath))) {
     const receipt = json(root, receiptPath);

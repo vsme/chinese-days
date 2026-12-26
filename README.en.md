@@ -8,7 +8,9 @@ This project provides a series of functions for querying Chinese holidays, adjus
 
 ## Automation
 
-Automation only appends the year after the latest recorded year; existing years are skipped. AI extracts official notice facts and proposes in-lieu dates with explanations. Statutory dates, compensatory rest and calendar conflicts are validated automatically, with correction retries before creating a regular PR. No per-year manual rules or in-lieu confirmation step is required. Email is sent only when the PR changes. The existing `.r()`, `.w()`, and `.i()` format is preserved. Merging a production holiday PR into `main` automatically increments the patch version, creates a version tag and publishes to npm. Test PRs do not trigger a release.
+Automation adds the year after the latest recorded year and skips requests for existing years. When a New Year’s break extends into the preceding December, the updater checks the full notice and adds any missing rest days, makeup workdays and in-lieu dates to the previous calendar year. All other historical data stays unchanged.
+
+AI extracts official notice facts and proposes in-lieu dates with explanations. Statutory dates, compensatory rest and calendar conflicts are validated automatically, with correction retries before creating a regular PR. No per-year manual rules or in-lieu confirmation step is required. Email is sent only when the PR changes. The existing `.r()`, `.w()`, and `.i()` format is preserved. Merging a production holiday PR into `main` automatically increments the patch version, creates a version tag and publishes to npm. Test PRs do not trigger a release.
 
 The 2027 holiday update quotes the official notice and explains how compensatory days off, makeup workdays and days off in lieu were identified for each holiday. [View the automatically generated PR #50](https://github.com/vsme/chinese-days/pull/50)
 

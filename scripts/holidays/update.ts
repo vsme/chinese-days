@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import ts from 'typescript';
+import { validateNewYearNotice } from './new-year';
 import { holidayPolicy, isWeekday, type StandardHoliday } from './policy';
 
 export const holidayIds = ['ny', 's', 't', 'l', 'd', 'n', 'm', 'a'] as const;
@@ -32,7 +33,7 @@ export interface Decision extends Holiday {
   basis: string;
 }
 export interface Review {
-  version: 2;
+  version: 2 | 3;
   year: number;
   sources: Source[];
   holidays: Decision[];
@@ -117,9 +118,24 @@ export function date(value: unknown, year: number): string {
   );
   return value;
 }
-function list(value: unknown, year: number): string[] {
+// Only the New Year break in a notice can reach back into the previous calendar.
+function noticeDate(value: unknown, year: number, id: HolidayId): string {
+  if (
+    id === 'ny' &&
+    typeof value === 'string' &&
+    value.startsWith(`${year - 1}-12-`)
+  )
+    return date(value, year - 1);
+  const day = date(value, year);
+  check(
+    id !== 'ny' || day.startsWith(`${year}-01-`),
+    `Invalid New Year date: ${day}`
+  );
+  return day;
+}
+function list(value: unknown, parseDay: (item: unknown) => string): string[] {
   check(Array.isArray(value) && value.length <= 366, 'Expected a date array');
-  const dates = value.map(item => date(item, year));
+  const dates = value.map(parseDay);
   check(new Set(dates).size === dates.length, 'Duplicate date');
   return dates.sort();
 }
@@ -171,14 +187,16 @@ export function parseExtraction(
         h.basis.length <= 2000,
       'Missing or oversized AI inLieu explanation'
     );
-    check(holidayIds.includes(h.id as HolidayId), 'Unknown holiday');
+    const id = h.id as HolidayId;
+    check(holidayIds.includes(id), 'Unknown holiday');
+    const parseDay = (value: unknown) => noticeDate(value, year, id);
     check(
       Array.isArray(h.rest) && h.rest.length > 0 && h.rest.length <= 366,
       `${h.id}: Missing rest ranges; omit holidays not scheduled by the notice`
     );
     const rest = h.rest.flatMap(pair => {
       check(Array.isArray(pair) && pair.length === 2, 'Expected [start, end]');
-      return range(date(pair[0], year), date(pair[1], year));
+      return range(parseDay(pair[0]), parseDay(pair[1]));
     });
     check(
       new Set(rest).size === rest.length,
@@ -211,14 +229,16 @@ export function parseExtraction(
       );
       return { url, quote };
     });
-    return {
-      id: h.id as HolidayId,
+    const decision = {
+      id,
       rest: rest.sort(),
-      work: list(h.work, year),
-      inLieu: list(h.inLieu, year),
+      work: list(h.work, parseDay),
+      inLieu: list(h.inLieu, parseDay),
       basis: normalize(h.basis),
       evidence,
     };
+    if (id === 'ny') validateNewYearNotice(year, sources, decision);
+    return decision;
   });
   const ids = new Set(holidays.map(h => h.id));
   check(ids.size === holidays.length, 'Duplicate holiday');
@@ -238,6 +258,7 @@ export function parseExtraction(
 interface Block {
   year: number;
   start: number;
+  chainEnd: number;
   end: number;
   holidays: Calendar[];
 }
@@ -350,6 +371,7 @@ export function readBlocks(source: string): Block[] {
       blocks.push({
         year,
         start: comment?.pos ?? node.getStart(file),
+        chainEnd: node.expression.end,
         end: node.end,
         holidays,
       });
@@ -385,6 +407,8 @@ export function validateAIDecisions(
   const allStatutory = new Set(Object.values(policy.statutory).flat());
   for (const h of holidays) {
     check(h.id in policy.statutory, `No statutory policy for ${h.id}`);
+    for (const day of [...h.rest, ...h.work, ...h.inLieu])
+      noticeDate(day, year, h.id);
     const statutory = policy.statutory[h.id as StandardHoliday];
     check(
       statutory.every(day => h.rest.includes(day)),
@@ -454,49 +478,132 @@ export function validateAIDecisions(
   }
   return holidays;
 }
+
+export function filterDates<T extends Calendar>(
+  holiday: T,
+  keep: (day: string) => boolean
+): T {
+  return {
+    ...holiday,
+    rest: holiday.rest.filter(keep),
+    work: holiday.work.filter(keep),
+    inLieu: holiday.inLieu.filter(keep),
+  };
+}
+
+// Validate statutory compensation on the entire break before splitting it.
+// A December fragment can consist solely of a makeup workday.
+export function splitByCalendarYear(
+  holidays: Decision[]
+): Map<number, Decision[]> {
+  validateCalendar(holidays);
+  const result = new Map<number, Decision[]>();
+  for (const h of holidays) {
+    const years = new Set(
+      [...h.rest, ...h.work].map(day => Number(day.slice(0, 4)))
+    );
+    for (const year of years) {
+      const fragment = filterDates(h, day => day.startsWith(`${year}-`));
+      const items = result.get(year) ?? [];
+      items.push(fragment);
+      result.set(year, items);
+    }
+  }
+  return result;
+}
+
 function args(day: string) {
   return day.slice(5).split('-').map(Number).join(', ');
 }
-export function renderChain(year: number, holidays: Decision[]): string {
+function renderHoliday(year: number, h: Calendar): string {
+  [...h.rest, ...h.work, ...h.inLieu].forEach(day => date(day, year));
+  let rest = '';
+  for (let i = 0; i < h.rest.length; i++) {
+    const start = h.rest[i];
+    while (
+      i + 1 < h.rest.length &&
+      Date.parse(h.rest[i + 1]) - Date.parse(h.rest[i]) === 86400000
+    )
+      i++;
+    rest += `.r(${args(start)})`;
+    if (h.rest[i] !== start) rest += `.to(${args(h.rest[i])})`;
+  }
+  return `    .${h.id}()${rest}${h.work.map(d => `.w(${args(d)})`).join('')}${h.inLieu.map(d => `.i(${args(d)})`).join('')}`;
+}
+export function renderChain(year: number, holidays: Calendar[]): string {
   validateCalendar(holidays);
   return (
     `arrangement.y(${year})\n` +
-    holidays
-      .map(h => {
-        const inLieu = h.inLieu;
-        [...h.rest, ...h.work, ...inLieu].forEach(day => date(day, year));
-        let rest = '';
-        for (let i = 0; i < h.rest.length; i++) {
-          const start = h.rest[i];
-          while (
-            i + 1 < h.rest.length &&
-            new Date(`${h.rest[i + 1]}T00:00:00Z`).getTime() -
-              new Date(`${h.rest[i]}T00:00:00Z`).getTime() ===
-              86400000
-          )
-            i++;
-          rest += `.r(${args(start)})`;
-          if (h.rest[i] !== start) rest += `.to(${args(h.rest[i])})`;
-        }
-        return `    .${h.id}()${rest}${h.work.map(d => `.w(${args(d)})`).join('')}${inLieu.map(d => `.i(${args(d)})`).join('')}`;
-      })
-      .join('\n') +
+    holidays.map(h => renderHoliday(year, h)).join('\n') +
     ';'
   );
 }
+
+export function mergePreviousYear(
+  source: string,
+  year: number,
+  holidays: Decision[]
+): string {
+  if (!holidays.length) return source;
+  const [ny] = holidays;
+  check(
+    holidays.length === 1 && ny.id === 'ny',
+    'Only New Year can extend into the previous year'
+  );
+  const block = readBlocks(source).find(b => b.year === year);
+  check(block, `Missing previous year: ${year}`);
+  validateCalendar([...block.holidays, ny]);
+  const missing = new Set<string>();
+  for (const day of [...ny.rest, ...ny.work]) {
+    check(
+      day.startsWith(`${year}-12-`),
+      `Unexpected previous-year date: ${day}`
+    );
+    const existing = block.holidays.filter(
+      h => h.rest.includes(day) || h.work.includes(day)
+    );
+    if (!existing.length) missing.add(day);
+    else
+      check(
+        existing.every(
+          h =>
+            h.id === ny.id && h.inLieu.includes(day) === ny.inLieu.includes(day)
+        ),
+        `${day}: conflicting historical holiday or inLieu classification`
+      );
+  }
+  if (!missing.size) return source;
+  const extra = filterDates(ny, day => missing.has(day));
+  // Insert at the end of the expression, leaving optional semicolons, comments
+  // and the earlier January .ny() on this same chain untouched.
+  return (
+    source.slice(0, block.chainEnd) +
+    '\n' +
+    renderHoliday(year, extra) +
+    source.slice(block.chainEnd)
+  );
+}
+
 export function appendYear(
   source: string,
   year: number,
   holidays: Decision[]
 ): string {
-  const blocks = readBlocks(source);
   const target = selectNewYear(source, year);
   check(
     !target.existing,
     `Year ${year} already exists; historical data cannot be changed`
   );
   validateAIDecisions(holidays, year);
-  const chain = renderChain(year, holidays);
+  const byYear = splitByCalendarYear(holidays);
+  const current = byYear.get(year);
+  check(current, `Missing calendar year: ${year}`);
+  const chain = renderChain(year, current);
+  const historical = mergePreviousYear(
+    source,
+    year - 1,
+    byYear.get(year - 1) ?? []
+  );
   const urls = [...new Set(holidays.flatMap(h => h.evidence.map(e => e.url)))];
   const comment = [
     '/**',
@@ -511,24 +618,74 @@ export function appendYear(
   ].join('\n');
   const init =
     /^\s*const\s+arrangement\s*=\s*new\s+Arrangement\s*\(\)\s*;?[^\S\n]*$/m.exec(
-      source
+      historical
     );
   check(init, 'Cannot find arrangement initialization');
   const pos = init.index + init[0].length;
   const updated =
-    source.slice(0, pos) + `\n  ${comment}\n  ${chain}\n` + source.slice(pos);
+    historical.slice(0, pos) +
+    `\n  ${comment}\n  ${chain}\n` +
+    historical.slice(pos);
+  validateYearInsertion(historical, updated, year, byYear);
+  return updated;
+}
+
+// Both generation and release use the old source plus the permitted December
+// additions as their baseline. Nothing else outside the new block may change.
+export function validateYearInsertion(
+  historical: string,
+  updated: string,
+  year: number,
+  byYear: Map<number, Decision[]>
+) {
   const after = readBlocks(updated);
-  check(after.length === blocks.length + 1, 'Unexpected year count change');
-  for (const block of blocks) {
-    const unchanged = after.find(b => b.year === block.year);
+  const added = after.find(b => b.year === year);
+  const canonical = (items: Calendar[]) =>
+    items
+      .map(({ id, rest, work, inLieu }) => ({ id, rest, work, inLieu }))
+      .sort((a, b) => a.id.localeCompare(b.id));
+  check(
+    added &&
+      JSON.stringify(canonical(added.holidays)) ===
+        JSON.stringify(canonical(byYear.get(year) ?? [])),
+    'Calendar does not match its validated review record'
+  );
+  const before = readBlocks(historical);
+  check(
+    Math.max(...before.map(b => b.year)) === year - 1 &&
+      after.length === before.length + 1,
+    'Expected exactly one new calendar year'
+  );
+  for (const block of before) {
+    const retained = after.find(b => b.year === block.year);
     check(
-      unchanged &&
-        source.slice(block.start, block.end) ===
-          updated.slice(unchanged.start, unchanged.end),
-      `Unexpected modification to ${block.year}`
+      retained &&
+        historical.slice(block.start, block.end) ===
+          updated.slice(retained.start, retained.end),
+      `Calendar has unexpected changes to ${block.year}`
     );
   }
-  return updated;
+  // Also protect the initialization, return value and inter-block comments.
+  const prefix = updated.slice(0, added.start).trimEnd();
+  const suffix = updated.slice(added.end).trimStart();
+  check(
+    historical.startsWith(prefix) &&
+      historical.endsWith(suffix) &&
+      !historical
+        .slice(prefix.length, historical.length - suffix.length)
+        .trim(),
+    'Calendar has unexpected changes outside the new year block'
+  );
+  const [december] = byYear.get(year - 1) ?? [];
+  if (december) {
+    const previous = after.find(b => b.year === year - 1);
+    const ny = previous?.holidays.find(h => h.id === 'ny');
+    for (const field of ['rest', 'work', 'inLieu'] as const)
+      check(
+        ny && december[field].every(day => ny[field].includes(day)),
+        `${year - 1} ny: missing ${field} dates`
+      );
+  }
 }
 function cell(value: string) {
   return value
@@ -559,7 +716,7 @@ export function renderReport(review: Review): string {
       lines.push(`- ${names[h.id]}：${cell(e.url)} — ${cell(e.quote)}`);
   lines.push(
     '',
-    '### 新年份逐日核对',
+    '### 公告逐日核对（按日期所属年份写入）',
     '',
     '| 日期 | 星期 | 节日 | 安排 | 调休标记 |',
     '| --- | --- | --- | --- | --- |'

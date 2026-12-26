@@ -165,6 +165,132 @@ describe('version preparation with real temporary Git repositories', () => {
     git(root, 'commit', '-m', 'chore(release): v1.5.10');
     return git(root, 'rev-parse', 'HEAD');
   }
+  function crossYearCalendar() {
+    const previous = readBlocks(source).find(block => block.year === 2025)!;
+    return (
+      source.slice(0, previous.end - 1) +
+      '\n    .ny().r(12, 31).w(12, 27).i(12, 31);' +
+      source.slice(previous.end)
+    );
+  }
+  function amendCrossYear(calendar = crossYearCalendar()) {
+    // Synthetic announcement exercises a full New Year break across two years.
+    const crossYearQuote =
+      '元旦：2025年12月31日至2026年1月3日放假调休，共4天。2025年12月27日、2026年1月4日上班。';
+    const input: typeof extraction = JSON.parse(JSON.stringify(extraction));
+    const ny = input.holidays.find(holiday => holiday.id === 'ny')!;
+    ny.rest = [['2025-12-31', '2026-01-03']];
+    ny.work.unshift('2025-12-27');
+    ny.inLieu.unshift('2025-12-31');
+    ny.evidence = [{ url: sources[0].url, quote: crossYearQuote }];
+    put(root, 'src/holidays/generate.ts', calendar);
+    put(root, 'data/holiday-reviews/2026.json', {
+      version: 3,
+      extraction: input,
+      review: {
+        version: 3,
+        year: 2026,
+        sources: [{ url: sources[0].url, text: `${quote} ${crossYearQuote}` }],
+      },
+    });
+    git(root, 'add', '.');
+    git(root, 'commit', '--amend', '--no-edit');
+    pr.merge_commit_sha = git(root, 'rev-parse', 'HEAD');
+  }
+  it('releases a complete cross-year record while retaining the previous January holiday', () => {
+    amendCrossYear();
+    expect(prepareHolidayRelease(root, pr, repository)).toMatchObject({
+      changed: true,
+      version: '1.5.10',
+    });
+    const previous = readBlocks(
+      fs.readFileSync(path.join(root, 'src/holidays/generate.ts'), 'utf8')
+    ).find(block => block.year === 2025)!;
+    expect(
+      previous.holidays.find(holiday => holiday.id === 'ny')
+    ).toMatchObject({
+      rest: ['2025-01-01', '2025-12-31'],
+      work: ['2025-12-27'],
+      inLieu: ['2025-12-31'],
+    });
+  });
+  it.each(['all', 'work', 'inLieu'])(
+    'rejects missing previous-year %s dates before preparing a release',
+    kind => {
+      const calendar =
+        kind === 'all'
+          ? source
+          : crossYearCalendar().replace(
+              kind === 'work' ? '.w(12, 27)' : '.i(12, 31)',
+              ''
+            );
+      amendCrossYear(calendar);
+      expect(() => prepareHolidayRelease(root, pr, repository)).toThrow(
+        'unexpected changes to 2025'
+      );
+      expect(git(root, 'status', '--porcelain')).toBe('');
+    }
+  );
+  it.each([2025, 2024])(
+    'rejects unrelated changes to %s even when the cross-year dates match',
+    changedYear => {
+      let calendar = crossYearCalendar();
+      const changed = readBlocks(calendar).find(
+        block => block.year === changedYear
+      )!;
+      calendar =
+        calendar.slice(0, changed.start) +
+        calendar
+          .slice(changed.start, changed.end)
+          .replace('.ny().r(1, 1)', '.ny().r(1, 2)') +
+        calendar.slice(changed.end);
+      amendCrossYear(calendar);
+      expect(() => prepareHolidayRelease(root, pr, repository)).toThrow(
+        `unexpected changes to ${changedYear}`
+      );
+      expect(git(root, 'status', '--porcelain')).toBe('');
+    }
+  );
+  it('rejects an extra previous-year date absent from the complete announcement', () => {
+    amendCrossYear(
+      crossYearCalendar().replace('.w(12, 27)', '.w(12, 27).w(12, 28)')
+    );
+    expect(() => prepareHolidayRelease(root, pr, repository)).toThrow(
+      'unexpected changes to 2025'
+    );
+    expect(git(root, 'status', '--porcelain')).toBe('');
+  });
+  it('rejects a change to the returned historical calendar outside the year blocks', () => {
+    amendCrossYear(
+      crossYearCalendar().replace(
+        'workdays: arrangement.workdays',
+        'workdays: {}'
+      )
+    );
+    expect(() => prepareHolidayRelease(root, pr, repository)).toThrow(
+      'unexpected changes outside'
+    );
+    expect(git(root, 'status', '--porcelain')).toBe('');
+  });
+  it('also protects historical data when releasing a version 2 review', () => {
+    const previous = readBlocks(source).find(block => block.year === 2025)!;
+    put(
+      root,
+      'src/holidays/generate.ts',
+      source.slice(0, previous.start) +
+        source
+          .slice(previous.start, previous.end)
+          .replace('.ny().r(1, 1)', '.ny().r(1, 2)') +
+        source.slice(previous.end)
+    );
+    git(root, 'add', '.');
+    git(root, 'commit', '--amend', '--no-edit');
+    pr.merge_commit_sha = git(root, 'rev-parse', 'HEAD');
+    expect(() => prepareHolidayRelease(root, pr, repository)).toThrow(
+      'unexpected changes to 2025'
+    );
+    expect(git(root, 'status', '--porcelain')).toBe('');
+  });
   it('updates package, lockfile and changelog exactly once, then atomically pushes a matching tag', () => {
     const plan = prepareHolidayRelease(root, pr, repository, '2026-10-10')!;
     expect(plan).toMatchObject({
