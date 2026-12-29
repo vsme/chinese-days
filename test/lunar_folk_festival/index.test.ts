@@ -30,6 +30,12 @@ describe('lunarFestivals', () => {
     ]);
   });
 
+  test('寒食节只出现在清明前一天，不延续到清明节气内的其他日期', () => {
+    const festivals = getLunarFestivals('2025-04-01', '2025-04-30');
+    const hanshi = festivals.filter(item => item.name.includes('寒食节'));
+    expect(hanshi.map(item => item.date)).toEqual(['2025-04-03']);
+  });
+
   test('should handle special festivals', () => {
     // 测试除夕（农历腊月最后一日）
     const result = getLunarFestivals('2025-01-28');

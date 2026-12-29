@@ -1,5 +1,5 @@
 import { getLunarDate, monthDays } from '../solar_lunar';
-import { getSolarTermsInRange } from '../solar_terms';
+import { getSolarTerms } from '../solar_terms';
 import { type Dayjs } from '../utils/dayjs';
 
 // 特殊节日处理器类型
@@ -102,7 +102,7 @@ export const SPECIAL_FESTIVAL_HANDLERS: ((
   // 处理寒食节（清明前一日）
   (current, result) => {
     const pureBrightnessDay = current.add(1, 'day');
-    const pureBrightness = getSolarTermsInRange(pureBrightnessDay).find(
+    const pureBrightness = getSolarTerms(pureBrightnessDay).find(
       t => t.term === 'pure_brightness'
     );
     if (pureBrightness) {
