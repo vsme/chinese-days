@@ -78,11 +78,8 @@ const getSolarTerms = (start?: ConfigType, end?: ConfigType): SolarTerm[] => {
       }
     });
 
-    /* 处理下个日期 */
-    current =
-      month === 12
-        ? current.add(1, 'year').startOf('year')
-        : current.add(1, 'month').startOf('month');
+    // 先回到月初再加一个月，避免 1 月 31 日等日期直接溢出到 3 月。
+    current = current.startOf('month').add(1, 'month');
   }
 
   return result;
