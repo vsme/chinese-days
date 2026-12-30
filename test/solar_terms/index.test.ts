@@ -182,6 +182,12 @@ describe('Solar Terms', () => {
         desc: 'Range covering Jan-Feb 2024',
       },
       {
+        start: '2024-01-31',
+        end: '2024-02-29',
+        expected: baseExpected2024JanFeb.slice(2),
+        desc: '从一月末开始查询不应跳过二月',
+      },
+      {
         start: '2024-03-01',
         end: '2024-03-31',
         expected: [
