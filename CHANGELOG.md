@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## [2.0.1](https://github.com/vsme/chinese-days/releases/tag/v2.0.1) (2026-12-30)
+
+- 修复 `getSolarTerms()` 从月末开始查询时可能跳过下个月的问题。例如，从 2024 年 1 月 31 日查到 2 月 29 日，现在会返回立春和雨水。见 [#55](https://github.com/vsme/chinese-days/pull/55)。
+- 修复 `getLunarFestivals()` 连续多天显示寒食节的问题。现在只有清明节气开始日的前一天标为寒食节。见 [#55](https://github.com/vsme/chinese-days/pull/55)。
+- 修复节假日自动更新脚本遗漏跨年元旦安排的问题。新公告涉及上一年 12 月时，按实际日期补入缺失的放假、补班和调休记录。见 [#54](https://github.com/vsme/chinese-days/pull/54)。
+
 ## [2.0.0](https://github.com/vsme/chinese-days/releases/tag/v2.0.0) (2026-11-18)
 
 - **不兼容变更**：`getSolarDateFromLunar()` 的 `date` 类型从 `string` 变为 `string | undefined`。普通月有效时优先返回普通月日期，仅闰月有效时返回闰月日期，均无效时返回 `undefined`。新增的 `isLeap` 表示 `date` 是否取自闰月；`leapMonthDate` 继续提供有效的闰月候选。[2.0 返回值与迁移示例](docs/zh/guide/from-lunar.md)
